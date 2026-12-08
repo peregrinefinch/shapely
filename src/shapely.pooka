@@ -1,0 +1,657 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Shapely checks JSON values against a schema, and says what is wrong
+//// and where.
+////
+//// A schema is ordinary JSON, written in the JSON Schema language, so the
+//// same schema can document an API and check its requests. Build one with
+//// the functions here, or decode one from text. `check` returns every
+//// violation, each with a JSON Pointer to the value at fault:
+////
+//// ```pooka
+//// module main
+////
+//// import pooka/json.{JInt, JObject, JString}
+//// import shapely.{Violation}
+////
+//// main() {
+////   let book =
+////     shapely.object([
+////       #("title", shapely.text() |> shapely.min_length(1)),
+////       #("pages", shapely.integer() |> shapely.minimum(1)),
+////     ], ["title"])
+////     |> shapely.closed
+////   let value = JObject([#("title", JString("")), #("pages", JInt(0))])
+////   assert shapely.check(book, value) == [
+////     Violation("#/title", "must be at least 1 character long"),
+////     Violation("#/pages", "must be at least 1"),
+////   ]
+//// }
+//// ```
+////
+//// `parse` decodes text and checks it in one step:
+////
+//// ```pooka
+//// module main
+////
+//// import shapely.{Violation}
+////
+//// main() {
+////   let tags = shapely.array(shapely.text()) |> shapely.max_items(2)
+////   assert shapely.parse("[\"owls\", 3]", tags) == Error([
+////     Violation("#/1", "must be a string"),
+////   ])
+//// }
+//// ```
+////
+//// The keywords checked are `type` (one name or a list), `enum`, `const`,
+//// `minLength`, `maxLength`, `minimum`, `maximum`, `exclusiveMinimum`,
+//// `exclusiveMaximum`, `multipleOf`, `properties`, `required`,
+//// `additionalProperties`, `minProperties`, `maxProperties`, `items`,
+//// `minItems`, `maxItems`, `uniqueItems`, `allOf`, `anyOf`, `oneOf`,
+//// `not`, `$ref` to `#/$defs/...`, and `format` for `date`, `date-time`,
+//// `email`, `uri` and `uuid`. Other keywords, such as `description`, are
+//// allowed and ignored.
+
+module shapely
+
+import pooka/calendar
+import pooka/float
+import pooka/int
+import pooka/json.{JArray, JBool, JFloat, JInt, JNull, JObject, JString, Json}
+import pooka/list
+import pooka/string
+
+/// One way a value breaks its schema: a JSON Pointer to the value
+/// (`#/authors/0/name`), and what is wrong with it.
+class Violation(pointer: String, detail: String)
+
+// --- checking ------------------------------------------------------------------
+
+/// Every way `value` breaks `schema`. An empty list means it fits.
+check(schema: Json, value: Json) -> List(Violation) {
+  _check(schema, schema, value, "#")
+}
+
+/// The value, if it fits the schema, or every violation.
+validate(schema: Json, value: Json) -> Result(Json, List(Violation)) {
+  match check(schema, value) {
+    [] -> Ok(value)
+    violations -> Error(violations)
+  }
+}
+
+/// Decode JSON text and check it. Text that is not JSON is one violation
+/// at `#`. Nesting deeper than 64 levels is refused.
+parse(text: String, schema: Json) -> Result(Json, List(Violation)) {
+  match json.decode_with_limits(text, string.byte_size(text), 64) {
+    Error(problem) -> Error([
+      Violation("#", "is not valid JSON: " + json.describe(problem)),
+    ])
+    Ok(value) -> validate(schema, value)
+  }
+}
+
+/// Is the text a calendar date written `YYYY-MM-DD`, as HTML date inputs
+/// and the `date` format write it?
+is_date(text: String) -> Bool {
+  string.length(text) == 10 && match calendar.parse_iso8601(text + "T00:00:00Z") {
+    Ok(_) -> True
+    Error(_) -> False
+  }
+}
+
+// --- building ------------------------------------------------------------------
+
+/// A string.
+text() -> Json {
+  _type("string")
+}
+
+/// A whole number.
+integer() -> Json {
+  _type("integer")
+}
+
+/// Any number.
+number() -> Json {
+  _type("number")
+}
+
+/// `true` or `false`.
+boolean() -> Json {
+  _type("boolean")
+}
+
+/// Only `null`.
+null() -> Json {
+  _type("null")
+}
+
+/// A list whose items all fit `items`.
+array(items: Json) -> Json {
+  JObject([#("type", JString("array")), #("items", items)])
+}
+
+/// An object with these properties, of which `required` must be present.
+/// Other properties are allowed unless the schema is `closed`.
+object(properties: List(#(String, Json)), required: List(String)) -> Json {
+  let base = [
+    #("type", JString("object")),
+    #("properties", JObject(properties))
+  ]
+  JObject(match required {
+    [] -> base
+    _ -> list.append(base, #("required", JArray(list.map(required, JString))))
+  })
+}
+
+/// One of these values exactly.
+one_of_values(values: List(Json)) -> Json {
+  JObject([#("enum", JArray(values))])
+}
+
+/// The schema, or `null`.
+nullable(schema: Json) -> Json {
+  JObject([#("anyOf", JArray([schema, null()]))])
+}
+
+/// Set a keyword, replacing it if the schema has it.
+set(schema: Json, keyword: String, value: Json) -> Json {
+  match schema {
+    JObject(entries) -> JObject(list.append(
+      list.filter(entries, fn(entry) { entry.0 != keyword }),
+      #(keyword, value)
+    ))
+    other -> other
+  }
+}
+
+/// Refuse properties the schema does not list.
+closed(schema: Json) -> Json {
+  set(schema, "additionalProperties", JBool(False))
+}
+
+/// At least `count` characters.
+min_length(schema: Json, count: Int) -> Json {
+  set(schema, "minLength", JInt(count))
+}
+
+/// At most `count` characters.
+max_length(schema: Json, count: Int) -> Json {
+  set(schema, "maxLength", JInt(count))
+}
+
+/// At least `bound`.
+minimum(schema: Json, bound: Int) -> Json {
+  set(schema, "minimum", JInt(bound))
+}
+
+/// At most `bound`.
+maximum(schema: Json, bound: Int) -> Json {
+  set(schema, "maximum", JInt(bound))
+}
+
+/// At least `count` items.
+min_items(schema: Json, count: Int) -> Json {
+  set(schema, "minItems", JInt(count))
+}
+
+/// At most `count` items.
+max_items(schema: Json, count: Int) -> Json {
+  set(schema, "maxItems", JInt(count))
+}
+
+/// No item twice.
+unique_items(schema: Json) -> Json {
+  set(schema, "uniqueItems", JBool(True))
+}
+
+/// A named format: `date`, `date-time`, `email`, `uri` or `uuid`.
+format(schema: Json, name: String) -> Json {
+  set(schema, "format", JString(name))
+}
+
+/// A description, for documentation. It is not checked.
+describe(schema: Json, text: String) -> Json {
+  set(schema, "description", JString(text))
+}
+
+// --- the checks ----------------------------------------------------------------
+
+_check(root: Json, schema: Json, value: Json, at: String) -> List(Violation) {
+  match schema {
+    JBool(True) -> []
+    JBool(False) -> [Violation(at, "is not allowed")]
+    _ -> match json.get(schema, "$ref") {
+      Some(JString(reference)) -> match _resolve(root, reference) {
+        Some(target) -> _check(root, target, value, at)
+        None -> [Violation(at, "refers to a missing schema, " + reference)]
+      }
+      _ -> match _type_error(schema, value) {
+        Some(detail) -> [Violation(at, detail)]
+        None -> list.flatten([
+          _choices(schema, value, at),
+          _text(schema, value, at),
+          _format(schema, value, at),
+          _number(schema, value, at),
+          _object(root, schema, value, at),
+          _array(root, schema, value, at),
+          _combined(root, schema, value, at),
+        ])
+      }
+    }
+  }
+}
+
+// `#/$defs/book` or `#/definitions/book`, and nested names.
+_resolve(root: Json, reference: String) -> Option(Json) {
+  match string.remove_prefix(reference, "#/") {
+    path if path != reference -> json.path(
+      root,
+      list.map(string.split(path, "/"), fn(part) {
+        string.replace(string.replace(part, "~1", "/"), "~0", "~")
+      })
+    )
+    _ -> match reference {
+      "#" -> Some(root)
+      _ -> None
+    }
+  }
+}
+
+_type_error(schema: Json, value: Json) -> Option(String) {
+  let allowed = match json.get(schema, "type") {
+    Some(JString(name)) -> [name]
+    Some(JArray(names)) -> list.filter_map(names, json.as_string)
+    _ -> []
+  }
+  match allowed == [] || list.any(allowed, fn(name) { _is(name, value) }) {
+    True -> None
+    False -> Some("must be " + _article(allowed))
+  }
+}
+
+_is(name: String, value: Json) -> Bool {
+  match #(name, value) {
+    #("object", JObject(_)) -> True
+    #("array", JArray(_)) -> True
+    #("string", JString(_)) -> True
+    #("integer", JInt(_)) -> True
+    #("integer", JFloat(number)) -> _whole(number)
+    #("number", JInt(_)) -> True
+    #("number", JFloat(_)) -> True
+    #("boolean", JBool(_)) -> True
+    #("null", JNull) -> True
+    _ -> False
+  }
+}
+
+_article(names: List(String)) -> String {
+  string.join(
+    list.map(names, fn(name) {
+      match name {
+        "object" | "array" | "integer" -> "an " + name
+        "null" -> "null"
+        _ -> "a " + name
+      }
+    }),
+    " or "
+  )
+}
+
+_choices(schema: Json, value: Json, at: String) -> List(Violation) {
+  let listed = match json.get(schema, "enum") {
+    Some(JArray(choices)) -> match list.any(choices, fn(choice) {
+      _same(choice, value)
+    }) {
+      True -> []
+      False -> [Violation(
+        at,
+        "must be one of " + string.join(list.map(choices, json.encode), ", ")
+      )]
+    }
+    _ -> []
+  }
+  let fixed = match json.get(schema, "const") {
+    Some(wanted) -> match _same(wanted, value) {
+      True -> []
+      False -> [Violation(at, "must be " + json.encode(wanted))]
+    }
+    None -> []
+  }
+  list.concat(listed, fixed)
+}
+
+_text(schema: Json, value: Json, at: String) -> List(Violation) {
+  match value {
+    JString(text) -> {
+      let length = string.grapheme_length(text)
+      list.flatten([
+        match _int(schema, "minLength") {
+          Some(least) if length < least -> [Violation(
+            at,
+            "must be at least " + _characters(least) + " long"
+          )]
+          _ -> []
+        },
+        match _int(schema, "maxLength") {
+          Some(most) if length > most -> [Violation(
+            at,
+            "must be at most " + _characters(most) + " long"
+          )]
+          _ -> []
+        },
+      ])
+    }
+    _ -> []
+  }
+}
+
+_format(schema: Json, value: Json, at: String) -> List(Violation) {
+  match #(json.get(schema, "format"), value) {
+    #(Some(JString(name)), JString(text)) -> {
+      let #(fits, example) = match name {
+        "date" -> #(is_date(text), "a date such as 2026-01-31")
+        "date-time" -> #(
+          match calendar.parse_iso8601(text) {
+            Ok(_) -> True
+            Error(_) -> False
+          },
+          "a time such as 2026-01-31T09:30:00Z"
+        )
+        "email" -> #(_email(text), "an email address")
+        "uri" -> #(_uri(text), "an absolute URI")
+        "uuid" -> #(_uuid(text), "a UUID")
+        _ -> #(True, "")
+      }
+      match fits {
+        True -> []
+        False -> [Violation(at, "must be " + example)]
+      }
+    }
+    _ -> []
+  }
+}
+
+_number(schema: Json, value: Json, at: String) -> List(Violation) {
+  match _float(value) {
+    None -> []
+    Some(number) -> list.flatten([
+      _bound(schema, "minimum", at, fn(least) { number < least }, "at least "),
+      _bound(schema, "maximum", at, fn(most) { number > most }, "at most "),
+      _bound(
+        schema,
+        "exclusiveMinimum",
+        at,
+        fn(least) { number <= least },
+        "more than "
+      ),
+      _bound(
+        schema,
+        "exclusiveMaximum",
+        at,
+        fn(most) { number >= most },
+        "less than "
+      ),
+      match #(json.get(schema, "multipleOf"), value) {
+        #(Some(JInt(step)), JInt(whole)) if step > 0 && whole % step != 0 -> [
+          Violation(at, "must be a multiple of " + int.to_string(step)),
+        ]
+        _ -> []
+      },
+    ])
+  }
+}
+
+_bound(
+  schema: Json,
+  keyword: String,
+  at: String,
+  breaks: fn(Float) -> Bool,
+  words: String
+) -> List(Violation) {
+  match json.get(schema, keyword) {
+    Some(bound) -> match _float(bound) {
+      Some(limit) if breaks(limit) -> [
+        Violation(at, "must be " + words + json.encode(bound)),
+      ]
+      _ -> []
+    }
+    None -> []
+  }
+}
+
+_object(root: Json, schema: Json, value: Json, at: String) -> List(Violation) {
+  match value {
+    JObject(entries) -> {
+      let properties = match json.get(schema, "properties") {
+        Some(JObject(properties)) -> properties
+        _ -> []
+      }
+      let missing = match json.get(schema, "required") {
+        Some(JArray(names)) -> list.filter_map(names, fn(name) {
+          match name {
+            JString(key) -> match list.key_find(entries, key) {
+              Some(_) -> None
+              None -> Some(Violation(_pointer(at, key), "is required"))
+            }
+            _ -> None
+          }
+        })
+        _ -> []
+      }
+      let extra = json.get(schema, "additionalProperties")
+      let present = list.flat_map(entries, fn(entry) {
+        let #(key, item) = entry
+        match list.key_find(properties, key) {
+          Some(inner) -> _check(root, inner, item, _pointer(at, key))
+          None -> match extra {
+            Some(JBool(False)) -> [
+              Violation(_pointer(at, key), "is not allowed")
+            ]
+            Some(JObject(inner)) -> _check(
+              root,
+              JObject(inner),
+              item,
+              _pointer(at, key)
+            )
+            _ -> []
+          }
+        }
+      })
+      let count = list.length(entries)
+      let size = list.flatten([
+        match _int(schema, "minProperties") {
+          Some(least) if count < least -> [Violation(
+            at,
+            "must have at least " + _count(least, "property", "properties")
+          )]
+          _ -> []
+        },
+        match _int(schema, "maxProperties") {
+          Some(most) if count > most -> [Violation(
+            at,
+            "must have at most " + _count(most, "property", "properties")
+          )]
+          _ -> []
+        },
+      ])
+      list.flatten([missing, present, size])
+    }
+    _ -> []
+  }
+}
+
+_array(root: Json, schema: Json, value: Json, at: String) -> List(Violation) {
+  match value {
+    JArray(items) -> {
+      let count = list.length(items)
+      let size = list.flatten([
+        match _int(schema, "minItems") {
+          Some(least) if count < least -> [Violation(
+            at,
+            "must have at least " + _count(least, "item", "items")
+          )]
+          _ -> []
+        },
+        match _int(schema, "maxItems") {
+          Some(most) if count > most -> [Violation(
+            at,
+            "must have at most " + _count(most, "item", "items")
+          )]
+          _ -> []
+        },
+      ])
+      let unique = match json.get(schema, "uniqueItems") == Some(JBool(True)) && _repeats(
+        items
+      ) {
+        True -> [Violation(at, "must not repeat an item")]
+        False -> []
+      }
+      let each = match json.get(schema, "items") {
+        Some(inner) -> list.flatten(list.index_map(items, fn(item, index) {
+          _check(root, inner, item, at + "/" + int.to_string(index))
+        }))
+        None -> []
+      }
+      list.flatten([size, unique, each])
+    }
+    _ -> []
+  }
+}
+
+_combined(root: Json, schema: Json, value: Json, at: String) -> List(Violation) {
+  let fits = fn(inner) { _check(root, inner, value, at) == [] }
+  list.flatten([
+    match json.get(schema, "allOf") {
+      Some(JArray(parts)) -> list.flat_map(parts, fn(part) {
+        _check(root, part, value, at)
+      })
+      _ -> []
+    },
+    match json.get(schema, "anyOf") {
+      Some(JArray(parts)) -> match list.any(parts, fits) {
+        True -> []
+        False -> [Violation(at, "must match one of the allowed shapes")]
+      }
+      _ -> []
+    },
+    match json.get(schema, "oneOf") {
+      Some(JArray(parts)) -> match list.length(list.filter(parts, fits)) {
+        1 -> []
+        0 -> [Violation(at, "must match one of the allowed shapes")]
+        _ -> [Violation(at, "must match only one of the allowed shapes")]
+      }
+      _ -> []
+    },
+    match json.get(schema, "not") {
+      Some(inner) -> match fits(inner) {
+        True -> [Violation(at, "must not match the excluded shape")]
+        False -> []
+      }
+      None -> []
+    },
+  ])
+}
+
+// Equal as JSON: 1 and 1.0 are the same number.
+_same(left: Json, right: Json) -> Bool {
+  match #(_float(left), _float(right)) {
+    #(Some(a), Some(b)) -> a == b
+    _ -> left == right
+  }
+}
+
+_repeats(items: List(Json)) -> Bool {
+  match items {
+    [] -> False
+    [first, ..rest] -> list.any(rest, fn(other) { _same(first, other) }) || _repeats(
+      rest
+    )
+  }
+}
+
+_email(text: String) -> Bool {
+  match string.split(text, "@") {
+    [local, domain] -> local != "" && string.contains(domain, ".") && !string.starts_with(
+      domain,
+      "."
+    ) && !string.ends_with(domain, ".") && !string.contains(text, " ")
+    _ -> False
+  }
+}
+
+_uri(text: String) -> Bool {
+  match string.split_once(text, ":") {
+    Some(#(scheme, rest)) -> rest != "" && !string.contains(text, " ") && match string.to_list(
+      scheme
+    ) {
+      [first, ..others] -> _letter(first) && list.all(others, fn(c) {
+        _letter(c) || c >= 48 && c <= 57 || c == 43 || c == 45 || c == 46
+      })
+      [] -> False
+    }
+    None -> False
+  }
+}
+
+_uuid(text: String) -> Bool {
+  let groups = string.split(text, "-")
+  list.map(groups, string.length) == [8, 4, 4, 4, 12] && list.all(
+    string.to_list(string.replace(text, "-", "")),
+    fn(c) { c >= 48 && c <= 57 || c >= 97 && c <= 102 || c >= 65 && c <= 70 }
+  )
+}
+
+_whole(number: Float) -> Bool {
+  match int.to_float(float.floor(number)) {
+    Ok(floored) -> floored == number
+    Error(_) -> False
+  }
+}
+
+_letter(c: Int) -> Bool {
+  c >= 97 && c <= 122 || c >= 65 && c <= 90
+}
+
+_count(count: Int, one: String, many: String) -> String {
+  match count {
+    1 -> "1 " + one
+    _ -> int.to_string(count) + " " + many
+  }
+}
+
+_characters(count: Int) -> String {
+  match count {
+    1 -> "1 character"
+    _ -> int.to_string(count) + " characters"
+  }
+}
+
+// RFC 6901 escapes `~` and `/` inside a key.
+_pointer(at: String, key: String) -> String {
+  at + "/" + string.replace(string.replace(key, "~", "~0"), "/", "~1")
+}
+
+_type(name: String) -> Json {
+  JObject([#("type", JString(name))])
+}
+
+_int(schema: Json, key: String) -> Option(Int) {
+  match json.get(schema, key) {
+    Some(JInt(number)) -> Some(number)
+    _ -> None
+  }
+}
+
+_float(value: Json) -> Option(Float) {
+  match value {
+    JInt(number) -> match int.to_float(number) {
+      Ok(converted) -> Some(converted)
+      Error(_) -> None
+    }
+    JFloat(number) -> Some(number)
+    _ -> None
+  }
+}

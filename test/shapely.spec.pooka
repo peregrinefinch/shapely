@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module shapely_test
+
+import pooka/json.{JArray, JBool, JFloat, JInt, JNull, JObject, JString, Json}
+import shapely.{Violation}
+
+_decode(text: String) -> Json {
+  let assert Ok(value) = json.decode(text)
+  value
+}
+
+test "types are checked, with integers counting as numbers" {
+  assert shapely.check(shapely.text(), JString("owl")) == []
+  assert shapely.check(shapely.text(), JInt(3)) == [
+    Violation("#", "must be a string")
+  ]
+  assert shapely.check(shapely.number(), JInt(3)) == []
+  assert shapely.check(shapely.integer(), JFloat(3.0)) == []
+  assert shapely.check(shapely.integer(), JFloat(3.5)) == [
+    Violation("#", "must be an integer")
+  ]
+  assert shapely.check(shapely.null(), JNull()) == []
+  assert shapely.check(_decode("{\"type\":[\"string\",\"null\"]}"), JBool(True)) == [
+    Violation("#", "must be a string or null"),
+  ]
+  assert shapely.check(_decode("{}"), JBool(True)) == []
+}
+
+test "string lengths count characters" {
+  let name = shapely.text() |> shapely.min_length(2) |> shapely.max_length(4)
+  assert shapely.check(name, JString("é")) == [
+    Violation("#", "must be at least 2 characters long"),
+  ]
+  assert shapely.check(name, JString("owlet")) == [
+    Violation("#", "must be at most 4 characters long"),
+  ]
+  assert shapely.check(name, JString("🦉🦉")) == []
+}
+
+test "numbers respect their bounds" {
+  let pages = shapely.integer() |> shapely.minimum(1) |> shapely.maximum(10)
+  assert shapely.check(pages, JInt(0)) == [Violation("#", "must be at least 1")]
+  assert shapely.check(pages, JInt(11)) == [
+    Violation("#", "must be at most 10")
+  ]
+  let exclusive = _decode(
+    "{\"exclusiveMinimum\":0,\"exclusiveMaximum\":1.5,\"multipleOf\":2}"
+  )
+  assert shapely.check(exclusive, JInt(0)) == [
+    Violation("#", "must be more than 0")
+  ]
+  assert shapely.check(exclusive, JFloat(1.5)) == [
+    Violation("#", "must be less than 1.5")
+  ]
+  assert shapely.check(_decode("{\"multipleOf\":5}"), JInt(12)) == [
+    Violation("#", "must be a multiple of 5"),
+  ]
+}
+
+test "enum and const compare JSON values" {
+  let colour = shapely.one_of_values([JString("red"), JString("blue")])
+  assert shapely.check(colour, JString("blue")) == []
+  assert shapely.check(colour, JString("green")) == [
+    Violation("#", "must be one of \"red\", \"blue\""),
+  ]
+  assert shapely.check(_decode("{\"const\":1}"), JFloat(1.0)) == []
+  assert shapely.check(_decode("{\"const\":1}"), JInt(2)) == [
+    Violation("#", "must be 1")
+  ]
+}
+
+test "objects report missing, unknown and nested problems" {
+  let book =
+  shapely.object(
+    [
+      #("title", shapely.text() |> shapely.min_length(1)),
+      #("a/b~c", shapely.integer()),
+    ],
+    ["title", "year"]
+  )
+  |> shapely.closed
+  let value = _decode("{\"title\":\"\",\"a/b~c\":\"x\",\"colour\":\"red\"}")
+  assert shapely.check(book, value) == [
+    Violation("#/year", "is required"),
+    Violation("#/title", "must be at least 1 character long"),
+    Violation("#/a~1b~0c", "must be an integer"),
+    Violation("#/colour", "is not allowed"),
+  ]
+}
+
+test "additional properties can have a schema of their own" {
+  let counts = _decode(
+    "{\"type\":\"object\",\"additionalProperties\":{\"type\":\"integer\"},\"minProperties\":1,\"maxProperties\":2}"
+  )
+  assert shapely.check(counts, _decode("{\"a\":1,\"b\":\"two\"}")) == [
+    Violation("#/b", "must be an integer"),
+  ]
+  assert shapely.check(counts, _decode("{}")) == [
+    Violation("#", "must have at least 1 property"),
+  ]
+  assert shapely.check(counts, _decode("{\"a\":1,\"b\":2,\"c\":3}")) == [
+    Violation("#", "must have at most 2 properties"),
+  ]
+}
+
+test "arrays check their size, uniqueness and items" {
+  let tags =
+  shapely.array(shapely.text())
+  |> shapely.min_items(1)
+  |> shapely.max_items(3)
+  |> shapely.unique_items
+  assert shapely.check(tags, JArray([])) == [
+    Violation("#", "must have at least 1 item")
+  ]
+  assert shapely.check(tags, _decode("[\"a\",\"b\",\"a\",1]")) == [
+    Violation("#", "must have at most 3 items"),
+    Violation("#", "must not repeat an item"),
+    Violation("#/3", "must be a string"),
+  ]
+}
+
+test "formats check dates, times, emails, URIs and UUIDs" {
+  let shape = fn(name) { shapely.text() |> shapely.format(name) }
+  assert shapely.check(shape("date"), JString("2024-02-29")) == []
+  assert shapely.check(shape("date"), JString("2023-02-29")) == [
+    Violation("#", "must be a date such as 2026-01-31"),
+  ]
+  assert shapely.check(shape("date-time"), JString("2026-01-31T09:30:00+01:00")) == []
+  assert shapely.check(shape("date-time"), JString("2026-01-31")) != []
+  assert shapely.check(shape("email"), JString("ada@example.com")) == []
+  assert shapely.check(shape("email"), JString("ada@example")) == [
+    Violation("#", "must be an email address"),
+  ]
+  assert shapely.check(shape("uri"), JString("https://example.com/a")) == []
+  assert shapely.check(shape("uri"), JString("/relative")) == [
+    Violation("#", "must be an absolute URI"),
+  ]
+  assert shapely.check(
+    shape("uuid"),
+    JString("123e4567-e89b-12d3-a456-426614174000")
+  ) == []
+  assert shapely.check(shape("uuid"), JString("123e4567")) == [
+    Violation("#", "must be a UUID")
+  ]
+  assert shapely.check(shape("hostname"), JString("anything")) == []
+  assert shapely.is_date("2026-12-31")
+  assert !shapely.is_date("2026-1-31")
+}
+
+test "combinations need all, any, exactly one or none" {
+  assert shapely.check(shapely.nullable(shapely.text()), JNull()) == []
+  assert shapely.check(shapely.nullable(shapely.text()), JInt(1)) == [
+    Violation("#", "must match one of the allowed shapes"),
+  ]
+  let both = JObject(
+    [
+      #(
+        "allOf",
+        JArray([shapely.integer(), shapely.integer() |> shapely.minimum(5)])
+      )
+    ]
+  )
+  assert shapely.check(both, JInt(3)) == [Violation("#", "must be at least 5")]
+  let one = JObject([#("oneOf", JArray([shapely.integer(), shapely.number()]))])
+  assert shapely.check(one, JInt(3)) == [
+    Violation("#", "must match only one of the allowed shapes"),
+  ]
+  assert shapely.check(one, JFloat(3.5)) == []
+  let not_text = JObject([#("not", shapely.text())])
+  assert shapely.check(not_text, JString("a")) == [
+    Violation("#", "must not match the excluded shape"),
+  ]
+}
+
+test "references point into $defs" {
+  let schema = _decode(
+    "{\"$defs\":{\"name\":{\"type\":\"string\",\"minLength\":1}},\"type\":\"array\",\"items\":{\"$ref\":\"#/$defs/name\"}}"
+  )
+  assert shapely.check(schema, _decode("[\"Ada\",\"\"]")) == [
+    Violation("#/1", "must be at least 1 character long"),
+  ]
+  let broken = _decode("{\"$ref\":\"#/$defs/missing\"}")
+  assert shapely.check(broken, JNull()) == [
+    Violation("#", "refers to a missing schema, #/$defs/missing"),
+  ]
+  assert shapely.check(JBool(False), JNull()) == [
+    Violation("#", "is not allowed")
+  ]
+}
+
+test "parse decodes and checks" {
+  let tags = shapely.array(shapely.text())
+  assert shapely.parse("[\"owls\"]", tags) == Ok(JArray([JString("owls")]))
+  let assert Error([Violation("#", detail)]) = shapely.parse("[\"owls\"", tags)
+  assert detail != ""
+  assert shapely.validate(tags, JString("x")) == Error(
+    [Violation("#", "must be an array")]
+  )
+}
+
+test "set replaces a keyword and describe adds documentation" {
+  let schema =
+  shapely.text()
+  |> shapely.min_length(1)
+  |> shapely.min_length(2)
+  |> shapely.describe("A name")
+  assert schema == JObject([
+    #("type", JString("string")),
+    #("minLength", JInt(2)),
+    #("description", JString("A name")),
+  ])
+  assert shapely.set(JBool(True), "type", JString("string")) == JBool(True)
+}

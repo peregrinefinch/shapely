@@ -1,0 +1,14 @@
+name = "shapely"
+version = "1.0.0"
+description = "Check JSON values against JSON Schema in Pooka, with a JSON Pointer for every problem"
+authors = ["Peregrine Finch"]
+licences = ["Apache-2.0"]
+repository = { type = "github", user = "peregrinefinch", repo = "shapely" }
+links = [
+  { title = "Issues", href = "https://github.com/peregrinefinch/shapely/issues" },
+  { title = "Compiler", href = "https://github.com/pooka-lang/pooka" },
+]
+
+[dependencies]
+pooka_stdlib = ">= 0.5.0 and < 1.0.0"
+pooka_json = ">= 1.0.0 and < 2.0.0"
